@@ -102,6 +102,69 @@ function extractInstagramPost() {
   return result;
 }
 
+// Sucht ein Objekt, das ALLE angegebenen Schlüssel besitzt (robuster als ein
+// einzelner Schlüssel, da z. B. "biography" auch in anderen Knoten vorkommen
+// kann). Durchsucht alle eingebetteten <script type="application/json">-Tags.
+function findNodeWithKeys(obj, keys, maxDepth = 20) {
+  const seen = new Set();
+  function walk(node, depth) {
+    if (!node || typeof node !== "object" || depth > maxDepth || seen.has(node)) return undefined;
+    seen.add(node);
+    if (keys.every((k) => Object.prototype.hasOwnProperty.call(node, k))) return node;
+    for (const k of Object.keys(node)) {
+      const result = walk(node[k], depth + 1);
+      if (result !== undefined) return result;
+    }
+    return undefined;
+  }
+  return walk(obj, 0);
+}
+
+// Instagram hat den alten REST-Endpunkt web_profile_info/ abgeschaltet
+// (liefert nur noch 404 HTML statt JSON) und rendert die Profildaten
+// stattdessen serverseitig als Relay-Preload in ein <script
+// type="application/json">-Tag der Seite (Schlüssel z. B.
+// "xig_user_by_username", aber dieser Wrapper-Key variiert je nach
+// Logged-in/-out-Status, daher wird direkt nach dem Profil-Knoten anhand
+// charakteristischer Felder gesucht statt nach dem Wrapper-Namen).
+function findInstagramEmbeddedProfile(expectedUsername) {
+  const scripts = Array.from(document.querySelectorAll('script[type="application/json"]'));
+  for (const script of scripts) {
+    let parsed;
+    try {
+      parsed = JSON.parse(script.textContent);
+    } catch (e) {
+      continue;
+    }
+    const node = findNodeWithKeys(parsed, ["follower_count", "username"]);
+    if (node && (!expectedUsername || String(node.username).toLowerCase() === expectedUsername.toLowerCase())) {
+      return node;
+    }
+  }
+  return null;
+}
+
+// Fallback auf den alten API-Endpunkt, falls Instagram ihn für manche
+// Konten/Sessions doch noch bedient oder ihn wieder reaktiviert.
+async function fetchInstagramProfileViaApi(username) {
+  const response = await fetch(
+    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
+    {
+      credentials: "include",
+      headers: { "x-ig-app-id": INSTAGRAM_APP_ID },
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Instagram-API antwortete mit Status ${response.status}.`);
+  }
+  const json = await response.json();
+  const user = json && json.data && json.data.user;
+  if (!user || !user.id) {
+    throw new Error("Profil-ID nicht in der Instagram-Antwort gefunden.");
+  }
+  return user;
+}
+
 async function extractInstagram() {
   if (isInstagramPostPage()) {
     return extractInstagramPost();
@@ -112,40 +175,48 @@ async function extractInstagram() {
     throw new Error("Kein Instagram-Profil auf dieser Seite erkannt.");
   }
 
-  const response = await fetch(
-    `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`,
-    {
-      credentials: "include",
-      headers: { "x-ig-app-id": INSTAGRAM_APP_ID },
+  let user = findInstagramEmbeddedProfile(username);
+  if (!user) {
+    try {
+      user = await fetchInstagramProfileViaApi(username);
+    } catch (apiErr) {
+      throw new Error(
+        `Profildaten weder im eingebetteten Seiten-JSON noch über die API gefunden (${apiErr.message}). ` +
+          `Seite ggf. neu laden oder Instagram hat das Format erneut geändert.`
+      );
     }
-  );
-  if (!response.ok) {
-    throw new Error(`Instagram-API antwortete mit Status ${response.status}. Eventuell eingeloggt sein nötig.`);
-  }
-  const json = await response.json();
-  const user = json && json.data && json.data.user;
-  if (!user || !user.id) {
-    throw new Error("Profil-ID nicht in der Instagram-Antwort gefunden.");
   }
 
+  const follower = user.follower_count ?? (user.edge_followed_by && user.edge_followed_by.count);
+  const following = user.following_count ?? (user.edge_follow && user.edge_follow.count);
+  const posts = user.all_media_count ?? (user.edge_owner_to_timeline_media && user.edge_owner_to_timeline_media.count);
+  const website =
+    user.external_url ||
+    (Array.isArray(user.bio_links) && user.bio_links.length ? user.bio_links[0].url : null);
+  const highlightCount =
+    user.highlight_reel_count ??
+    (user.lox_highlights_connection && Array.isArray(user.lox_highlights_connection.edges)
+      ? user.lox_highlights_connection.edges.length
+      : null);
+
   const result = {
-    "Profil-ID": user.id,
+    "Profil-ID": user.id || user.pk,
     "Benutzername": user.username || username,
     "Anzeigename": user.full_name || null,
     "Bio": user.biography || null,
     "Privates Konto": typeof user.is_private === "boolean" ? (user.is_private ? "Ja" : "Nein") : null,
     "Verifiziert": typeof user.is_verified === "boolean" ? (user.is_verified ? "Ja" : "Nein") : null,
     "Business-Konto": typeof user.is_business_account === "boolean" ? (user.is_business_account ? "Ja" : "Nein") : null,
-    "Follower": user.edge_followed_by ? user.edge_followed_by.count : null,
-    "Folgt": user.edge_follow ? user.edge_follow.count : null,
-    "Beiträge": user.edge_owner_to_timeline_media ? user.edge_owner_to_timeline_media.count : null,
+    "Follower": follower ?? null,
+    "Folgt": following ?? null,
+    "Beiträge": posts ?? null,
     "Kategorie": user.category_name || null,
-    "Website": user.external_url || null,
+    "Website": website || null,
     "Geschäftliche E-Mail": user.public_email || null,
     "Geschäftliche Telefonnummer": user.public_phone_number || null,
     "Adresse": [user.address_street, user.city_name, user.zip].filter(Boolean).join(", ") || null,
     "Pronomen": Array.isArray(user.pronouns) && user.pronouns.length ? user.pronouns.join(", ") : null,
-    "Story-Highlights": user.highlight_reel_count ?? null,
+    "Story-Highlights": highlightCount ?? null,
     "Kürzlich beigetreten": typeof user.is_joined_recently === "boolean" ? (user.is_joined_recently ? "Ja (kein exaktes Datum verfügbar)" : "Nein") : null,
     "Profilbild": user.profile_pic_url_hd || user.profile_pic_url || null,
   };

@@ -11,19 +11,43 @@ function getFacebookIdFromUrl() {
   return null;
 }
 
-function getFacebookIdFromSource() {
-  const html = document.documentElement.innerHTML;
-  const patterns = [
-    /"userID":"(\d+)"/,
-    /"USER_ID":"(\d+)"/,
-    /"entity_id":"(\d+)"/,
-    /profile_id=(\d+)/,
-  ];
-  for (const pattern of patterns) {
+const FACEBOOK_ID_PATTERNS = [
+  /"userID":"(\d+)"/,
+  /"USER_ID":"(\d+)"/,
+  /"entity_id":"(\d+)"/,
+  /profile_id=(\d+)/,
+];
+
+function getFacebookIdFromHtml(html) {
+  for (const pattern of FACEBOOK_ID_PATTERNS) {
     const match = html.match(pattern);
     if (match) return match[1];
   }
   return null;
+}
+
+function getFacebookIdFromSource() {
+  return getFacebookIdFromHtml(document.documentElement.innerHTML);
+}
+
+// Facebook ist eine SPA: nach einem Klick-Navigieren zu einem anderen Profil
+// (ohne vollen Seiten-Reload) bleiben die ursprünglich beim ersten Laden
+// eingebetteten <script>-Inhalte (u. a. das "userID"-Feld) im DOM stehen und
+// werden nicht durch die Daten des neuen Profils ersetzt – daher griff
+// getFacebookIdFromSource() dann auf die ID des zuvor besuchten Profils
+// (im schlimmsten Fall das eigene) zurück. Ein frischer fetch() derselben
+// URL liefert serverseitig neu gerendertes HTML mit der korrekten ID für
+// das aktuell angezeigte Profil, genau wie ein manuelles F5 – nur ohne dass
+// die Seite tatsächlich neu geladen werden muss.
+async function getFacebookIdFresh() {
+  try {
+    const response = await fetch(window.location.href, { credentials: "include" });
+    if (!response.ok) return null;
+    const html = await response.text();
+    return getFacebookIdFromHtml(html);
+  } catch (e) {
+    return null;
+  }
 }
 
 function getFacebookUsernameFromUrl() {
@@ -57,7 +81,7 @@ function getFacebookPostDate() {
   return null;
 }
 
-function extractFacebook() {
+async function extractFacebook() {
   if (isFacebookPostPage()) {
     const postDate = getFacebookPostDate();
     if (!postDate) {
@@ -70,7 +94,7 @@ function extractFacebook() {
     throw new Error("Keine Facebook-Profilseite oder kein Beitrag erkannt.");
   }
 
-  const id = getFacebookIdFromUrl() || getFacebookIdFromSource();
+  const id = getFacebookIdFromUrl() || (await getFacebookIdFresh()) || getFacebookIdFromSource();
   if (!id) {
     throw new Error("Profil-ID konnte nicht gefunden werden (Facebook verschleiert IDs oft bei Vanity-URLs).");
   }
